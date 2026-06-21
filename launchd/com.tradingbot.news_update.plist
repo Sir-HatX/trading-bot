@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.tradingbot.news_update</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/kali/Documents/personal/trading-bot/scripts/run_news_update.sh</string>
+    </array>
+
+    <!-- Every 2 hours (7200 seconds). RunAtLoad fires immediately on install. -->
+    <key>StartInterval</key>
+    <integer>7200</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>WorkingDirectory</key>
+    <string>/tmp</string>
+
+    <key>StandardOutPath</key>
+    <string>/Users/kali/Documents/personal/trading-bot/logs/launchd_news.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/kali/Documents/personal/trading-bot/logs/launchd_news_err.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>HOME</key>
+        <string>/Users/kali</string>
+    </dict>
+</dict>
+</plist>

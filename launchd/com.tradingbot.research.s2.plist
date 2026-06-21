@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.tradingbot.research.s2</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/kali/Documents/personal/trading-bot/scripts/run_research.sh</string>
+        <string>s2</string>
+    </array>
+
+    <!-- S2: European session — 6:00 PM Nairobi (EAT, UTC+3) = 15:00 UTC -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>18</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/kali/Documents/personal/trading-bot</string>
+
+    <key>StandardOutPath</key>
+    <string>/Users/kali/Documents/personal/trading-bot/logs/launchd_research_s2.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/kali/Documents/personal/trading-bot/logs/launchd_research_s2_err.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>HOME</key>
+        <string>/Users/kali</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>

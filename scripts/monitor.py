@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
 Trading bot monitor + scheduler.
-Runs market scans (30 min), news updates (2 hrs), and journal (2 AM) automatically.
-Press Ctrl+C to stop all tasks and exit cleanly.
+Runs market scans (every 30 min), news updates (every 2 hrs), and journal (2 AM)
+by launching the shell scripts directly — no launchd required.
 
 Usage: python3 scripts/monitor.py
+       Press Ctrl+C to stop all tasks and exit cleanly.
 """
 import json
 import os
+import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -25,10 +28,17 @@ from rich import box
 load_dotenv()
 PROJECT_DIR = Path(__file__).parent.parent
 
+# Tasks currently running — updated by Scheduler, read by Task.is_running
+_running_tasks: set = set()
+
+# Shared flag — set by get_portfolio() every refresh tick.
+# Fast-mode scan interval kicks in when positions are open.
+_positions_open: bool = False
+
 
 def _bybit_session():
     from pybit.unified_trading import HTTP
-    demo = os.getenv("BYBIT_DEMO", "true").lower() == "true"
+    demo    = os.getenv("BYBIT_DEMO", "true").lower() == "true"
     key_path = os.getenv("BYBIT_PRIVATE_KEY_PATH")
     use_rsa  = bool(key_path)
     secret   = Path(key_path).read_text().strip() if use_rsa else os.getenv("BYBIT_API_SECRET", "")
@@ -39,9 +49,6 @@ def _bybit_session():
         rsa_authentication=use_rsa,
     )
 
-# Shared flag — set by get_portfolio() every 30 s.
-# Used to show "(fast)" label when positions are open (launchd uses 5-min plist interval).
-_positions_open: bool = False
 
 LEVEL_STYLES = {
     "dim":       "dim",
@@ -61,7 +68,6 @@ SOURCE_STYLES = {
 
 
 def classify_line(line: str) -> str:
-    """Assign a display level to a log line based on its content."""
     low = line.lower()
     if line.startswith("[STEP]"):
         return "alert"
@@ -83,8 +89,6 @@ def classify_line(line: str) -> str:
 
 
 # ── File-based log reader ──────────────────────────────────────────────────
-# Reads from on-disk run_scan / run_news / run_journal logs so Claude's output
-# is visible even when the monitor was not running during the scan.
 _file_cache: List[tuple] = []
 _file_cache_ts: float = 0.0
 
@@ -92,13 +96,13 @@ _file_cache_ts: float = 0.0
 def _refresh_file_logs():
     global _file_cache, _file_cache_ts
     now = time.time()
-    if now - _file_cache_ts < 8:        # re-read files at most every 8 s
+    if now - _file_cache_ts < 8:
         return
     _file_cache_ts = now
 
     log_dir = PROJECT_DIR / "logs"
     buckets = [
-        ("run_scan_*.log",    "Scan",    2, 120),  # last 2 scan logs, 120 lines each
+        ("run_scan_*.log",    "Scan",    2, 120),
         ("run_news_*.log",    "News",    1, 20),
         ("run_journal_*.log", "Journal", 1, 30),
     ]
@@ -120,9 +124,8 @@ def _refresh_file_logs():
     _file_cache = entries
 
 
-# ── Bot step state ────────────────────────────────────────────────────────
+# ── Bot step state ─────────────────────────────────────────────────────────
 def _read_bot_state() -> dict:
-    """Read the current bot step written by run_market_scan.sh."""
     try:
         return json.loads((PROJECT_DIR / "logs" / "bot_state.json").read_text())
     except Exception:
@@ -130,7 +133,6 @@ def _read_bot_state() -> dict:
 
 
 def _get_claude_step() -> str:
-    """When Claude is running, return the most recent [STEP] marker from logs."""
     _refresh_file_logs()
     for _src, line, _lv, _ts in reversed(_file_cache):
         if line.startswith("[STEP]"):
@@ -138,15 +140,16 @@ def _get_claude_step() -> str:
     return "Initializing..."
 
 
-# ── Task definition (display-only — launchd is the scheduler) ─────────────
+# ── Task definition ────────────────────────────────────────────────────────
 @dataclass
 class Task:
     name: str
     label: str
-    log_pattern: str               # glob for log files written by launchd
+    script: str                          # filename inside scripts/
+    log_pattern: str
     interval_sec: Optional[int] = None
     fast_interval_sec: Optional[int] = None
-    daily_time: Optional[str] = None
+    daily_time: Optional[str] = None     # "HH:MM" — fires once per day at this time
 
     def _latest_log(self) -> Optional[Path]:
         files = sorted((PROJECT_DIR / "logs").glob(self.log_pattern))
@@ -154,23 +157,7 @@ class Task:
 
     @property
     def is_running(self) -> bool:
-        f = self._latest_log()
-        if not f:
-            return False
-        age = time.time() - f.stat().st_mtime
-        if age > 300:
-            return False
-        try:
-            lines = [l for l in f.read_text().splitlines() if l.strip()]
-            for line in reversed(lines[-5:]):
-                low = line.lower()
-                if "finished" in low or "no signals" in low or "scan complete" in low:
-                    return False
-                if "started" in low:
-                    return True
-        except Exception:
-            pass
-        return age < 120
+        return self.name in _running_tasks
 
     @property
     def last_run(self) -> float:
@@ -191,35 +178,33 @@ class Task:
             pass
         return "—"
 
-    def _effective_interval(self) -> Optional[int]:
-        if self.interval_sec is None:
-            return None
-        if self.fast_interval_sec and _positions_open:
-            return self.fast_interval_sec
-        return self.interval_sec
+    def seconds_until_next(self, last_fired: float) -> Optional[int]:
+        now = time.time()
 
-    def seconds_until_next(self) -> Optional[int]:
-        interval = self._effective_interval()
-        if interval is not None:
-            elapsed = time.time() - self.last_run
-            return max(0, int(interval - elapsed))
+        if self.interval_sec is not None:
+            interval = (self.fast_interval_sec
+                        if self.fast_interval_sec and _positions_open
+                        else self.interval_sec)
+            reference = max(last_fired, self.last_run)
+            return max(0, int(interval - (now - reference)))
+
         if self.daily_time is not None:
             h, m = map(int, self.daily_time.split(":"))
-            now = datetime.now()
-            target = now.replace(hour=h, minute=m, second=0, microsecond=0)
-            if target.timestamp() <= time.time():
+            target = datetime.now().replace(hour=h, minute=m, second=0, microsecond=0)
+            if target.timestamp() <= now:
                 target += timedelta(days=1)
-            return int(target.timestamp() - time.time())
+            return int(target.timestamp() - now)
+
         return None
 
-    def next_run_label(self) -> str:
-        secs = self.seconds_until_next()
+    def next_run_label(self, last_fired: float) -> str:
+        secs = self.seconds_until_next(last_fired)
         if secs is None:
             return "—"
         if secs == 0:
             return "now"
         h, rem = divmod(secs, 3600)
-        m, s = divmod(rem, 60)
+        m, s   = divmod(rem, 60)
         if h > 0:
             return f"{h}h {m}m"
         if m > 0:
@@ -227,11 +212,12 @@ class Task:
         return f"{s}s"
 
 
-# ── Task definitions (intervals mirror launchd plists) ─────────────────────
+# ── Task definitions ───────────────────────────────────────────────────────
 TASKS = [
     Task(
         name="market_scan",
         label="Scan",
+        script="run_market_scan.sh",
         log_pattern="run_scan_*.log",
         interval_sec=1800,
         fast_interval_sec=300,
@@ -239,16 +225,105 @@ TASKS = [
     Task(
         name="news_update",
         label="News",
+        script="run_news_update.sh",
         log_pattern="run_news_*.log",
         interval_sec=7200,
     ),
     Task(
         name="journal",
         label="Journal",
+        script="run_journal.sh",
         log_pattern="run_journal_*.log",
         daily_time="02:00",
     ),
 ]
+
+
+# ── Scheduler ──────────────────────────────────────────────────────────────
+class Scheduler:
+    """Fires tasks at their configured intervals in background threads."""
+
+    TICK = 30  # seconds between schedule checks
+
+    def __init__(self, tasks: List[Task]):
+        self.tasks      = tasks
+        self._procs:    dict = {}          # name → Popen
+        self._last_fired: dict = {t.name: 0.0 for t in tasks}
+        self._stop      = threading.Event()
+        self._thread    = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        for proc in self._procs.values():
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    # ── Internal ──────────────────────────────────────────────────────────
+    def _loop(self):
+        # Fire any overdue tasks immediately on startup
+        for task in self.tasks:
+            if self._is_due(task):
+                self._fire(task)
+
+        while not self._stop.wait(self.TICK):
+            for task in self.tasks:
+                if self._is_due(task):
+                    self._fire(task)
+
+    def _is_due(self, task: Task) -> bool:
+        if task.name in _running_tasks:
+            return False
+
+        now        = time.time()
+        last_fired = self._last_fired[task.name]
+
+        if task.interval_sec is not None:
+            interval  = (task.fast_interval_sec
+                         if task.fast_interval_sec and _positions_open
+                         else task.interval_sec)
+            # Use whichever is more recent: our own fire record or the log file
+            reference = max(last_fired, task.last_run)
+            return (now - reference) >= interval
+
+        if task.daily_time is not None:
+            h, m = map(int, task.daily_time.split(":"))
+            target_today = datetime.now().replace(
+                hour=h, minute=m, second=0, microsecond=0
+            ).timestamp()
+            in_window   = abs(now - target_today) <= (self.TICK + 5)
+            not_recent  = (now - last_fired) > 23 * 3600
+            return in_window and not_recent
+
+        return False
+
+    def _fire(self, task: Task):
+        script = PROJECT_DIR / "scripts" / task.script
+        _running_tasks.add(task.name)
+        self._last_fired[task.name] = time.time()
+
+        proc = subprocess.Popen(
+            ["/bin/bash", str(script)],
+            cwd=str(PROJECT_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self._procs[task.name] = proc
+        threading.Thread(
+            target=self._wait, args=(task.name, proc), daemon=True
+        ).start()
+
+    def _wait(self, name: str, proc: subprocess.Popen):
+        proc.wait()
+        _running_tasks.discard(name)
+        self._procs.pop(name, None)
+
+    def last_fired(self, task: Task) -> float:
+        return self._last_fired[task.name]
 
 
 # ── Bybit portfolio ────────────────────────────────────────────────────────
@@ -256,11 +331,11 @@ def get_portfolio():
     global _positions_open
     try:
         s = _bybit_session()
-        wallet = s.get_wallet_balance(accountType="UNIFIED")["result"]["list"][0]
+        wallet    = s.get_wallet_balance(accountType="UNIFIED")["result"]["list"][0]
         positions = [p for p in s.get_positions(category="linear", settleCoin="USDT")["result"]["list"]
                      if float(p.get("size", 0)) > 0]
-        pending = [o for o in s.get_open_orders(category="linear", settleCoin="USDT")["result"]["list"]
-                   if o.get("orderStatus") in ("New", "PartiallyFilled")]
+        pending   = [o for o in s.get_open_orders(category="linear", settleCoin="USDT")["result"]["list"]
+                     if o.get("orderStatus") in ("New", "PartiallyFilled")]
         _positions_open = len(positions) > 0 or len(pending) > 0
         return wallet, positions, pending
     except Exception:
@@ -268,9 +343,8 @@ def get_portfolio():
 
 
 def count_todays_trades() -> int:
-    """Count orders actually filled today via Bybit order history."""
     try:
-        s = _bybit_session()
+        s        = _bybit_session()
         start_ms = int(datetime.now().replace(
             hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
         total = 0
@@ -282,7 +356,7 @@ def count_todays_trades() -> int:
                 pass
         return total
     except Exception:
-        # Fallback: count log entries
+        import re
         today = datetime.now().strftime("%Y-%m-%d")
         count = 0
         for prefix in ("spot", "perp"):
@@ -293,7 +367,6 @@ def count_todays_trades() -> int:
 
 
 def _bot_entry_prices() -> List[tuple]:
-    """Return (symbol, entry_price) for every trade the bot scripts logged."""
     import re
     entries = []
     pattern = re.compile(
@@ -310,28 +383,23 @@ def _bot_entry_prices() -> List[tuple]:
 
 
 def get_performance():
-    """Fetch closed-trade PnL stats — only trades the bot placed."""
     try:
-        s = _bybit_session()
-        resp   = s.get_closed_pnl(category="linear", limit=50)
-        all_trades = resp["result"]["list"]
+        s          = _bybit_session()
+        all_trades = s.get_closed_pnl(category="linear", limit=50)["result"]["list"]
         if not all_trades:
             return {"trades": [], "total_pnl": 0, "today_pnl": 0,
                     "wins": 0, "losses": 0, "best": 0, "worst": 0}
 
-        # Keep only trades whose entry price matches a bot trade-log entry.
-        # Tolerance: $2 for BTC-scale, $0.50 for alts — covers minor fill slippage.
         bot_entries = _bot_entry_prices()
         def is_bot_trade(t) -> bool:
             if not bot_entries:
-                return True        # no logs yet → show everything
+                return True
             sym   = t.get("symbol", "")
             entry = float(t.get("avgEntryPrice", 0))
             tol   = 2.0 if "BTC" in sym else 0.5
             return any(s == sym and abs(e - entry) <= tol for s, e in bot_entries)
 
-        trades = [t for t in all_trades if is_bot_trade(t)]
-
+        trades    = [t for t in all_trades if is_bot_trade(t)]
         if not trades:
             return {"trades": [], "total_pnl": 0, "today_pnl": 0,
                     "wins": 0, "losses": 0, "best": 0, "worst": 0}
@@ -347,10 +415,9 @@ def get_performance():
             pnl  = float(t.get("closedPnl", 0))
             ts   = int(t.get("updatedTime", 0))
             side = t.get("side", "")
-            direction = "Long" if side == "Sell" else "Short"
             rows.append({
                 "symbol":    t.get("symbol", ""),
-                "direction": direction,
+                "direction": "Long" if side == "Sell" else "Short",
                 "entry":     float(t.get("avgEntryPrice", 0)),
                 "exit":      float(t.get("avgExitPrice",  0)),
                 "pnl":       pnl,
@@ -360,14 +427,13 @@ def get_performance():
             if ts >= today_ms:
                 today_pnl += pnl
 
-        wins   = sum(1 for p in pnls if p > 0)
-        losses = len(pnls) - wins
+        wins = sum(1 for p in pnls if p > 0)
         return {
             "trades":    rows[:8],
             "total_pnl": sum(pnls),
             "today_pnl": today_pnl,
             "wins":      wins,
-            "losses":    losses,
+            "losses":    len(pnls) - wins,
             "best":      max(pnls),
             "worst":     min(pnls),
         }
@@ -381,46 +447,41 @@ def panel_portfolio(wallet, positions) -> Panel:
         return Panel("[dim]Bybit unreachable[/dim]", title="Portfolio",
                      border_style="red", box=box.ROUNDED)
 
-    equity   = float(wallet.get("totalEquity", 0))
+    equity    = float(wallet.get("totalEquity", 0))
     available = float(wallet.get("totalAvailableBalance", 0))
-    usdt     = next((float(c["walletBalance"]) for c in wallet["coin"] if c["coin"] == "USDT"), 0.0)
-    usdt_pct = usdt / equity * 100 if equity > 0 else 0
+    usdt      = next((float(c["walletBalance"]) for c in wallet["coin"] if c["coin"] == "USDT"), 0.0)
+    usdt_pct  = usdt / equity * 100 if equity > 0 else 0
 
     t = Table.grid(padding=(0, 2))
     t.add_column(style="dim")
     t.add_column()
     t.add_row("Equity",    f"[bold cyan]${equity:,.2f}[/bold cyan]")
     t.add_row("Available", f"${available:,.2f}")
-    t.add_row("USDT",      f"[{'green' if usdt_pct >= 20 else 'red'}]{usdt_pct:.1f}%  (${usdt:,.0f})[/]")
+    t.add_row("USDT",      f"[{'green' if usdt_pct >= 10 else 'red'}]{usdt_pct:.1f}%  (${usdt:,.0f})[/]")
     t.add_row("Perps",     str(len(positions)))
     return Panel(t, title="[bold]Portfolio[/bold]", border_style="cyan", box=box.ROUNDED)
 
 
 def panel_performance(perf) -> Panel:
     if perf is None:
-        return Panel("[dim]Loading...[/dim]", title="Performance", border_style="yellow", box=box.ROUNDED)
+        return Panel("[dim]Loading...[/dim]", title="Performance",
+                     border_style="yellow", box=box.ROUNDED)
 
-    total   = perf["wins"] + perf["losses"]
-    wr_pct  = perf["wins"] / total * 100 if total > 0 else 0
-    wr_col  = "green" if wr_pct >= 50 else "red"
-    tp_col  = "green" if perf["total_pnl"] >= 0 else "red"
-    td_col  = "green" if perf["today_pnl"] >= 0 else "red"
+    total  = perf["wins"] + perf["losses"]
+    wr_pct = perf["wins"] / total * 100 if total > 0 else 0
+    wr_col = "green" if wr_pct >= 50 else "red"
+    tp_col = "green" if perf["total_pnl"] >= 0 else "red"
+    td_col = "green" if perf["today_pnl"] >= 0 else "red"
 
-    # Summary row
     summary = Table.grid(padding=(0, 2))
     summary.add_column(style="dim"); summary.add_column()
     summary.add_row("All-time PnL", f"[{tp_col} bold]${perf['total_pnl']:+,.2f}[/]")
     summary.add_row("Today PnL",    f"[{td_col}]${perf['today_pnl']:+,.2f}[/]")
-    summary.add_row(
-        "Win rate",
-        f"[{wr_col} bold]{perf['wins']}W / {perf['losses']}L  ({wr_pct:.0f}%)[/]",
-    )
-    summary.add_row(
-        "Best / Worst",
-        f"[green]+${perf['best']:.2f}[/]  [dim]/[/]  [red]-${abs(perf['worst']):.2f}[/]",
-    )
+    summary.add_row("Win rate",
+        f"[{wr_col} bold]{perf['wins']}W / {perf['losses']}L  ({wr_pct:.0f}%)[/]")
+    summary.add_row("Best / Worst",
+        f"[green]+${perf['best']:.2f}[/]  [dim]/[/]  [red]-${abs(perf['worst']):.2f}[/]")
 
-    # Recent trades table
     trades_t = Table(box=box.SIMPLE, show_header=True, header_style="bold dim", padding=(0, 1))
     trades_t.add_column("Symbol",  width=9)
     trades_t.add_column("Dir",     width=6)
@@ -436,77 +497,69 @@ def panel_performance(perf) -> Panel:
         ts_s  = (datetime.fromtimestamp(r["ts"] / 1000).strftime("%m-%d %H:%M")
                  if r["ts"] else "—")
         trades_t.add_row(r["symbol"], dir_s,
-                         f"${r['entry']:,.2f}", f"${r['exit']:,.2f}",
-                         pnl_s, ts_s)
+                         f"${r['entry']:,.2f}", f"${r['exit']:,.2f}", pnl_s, ts_s)
 
-    from rich.console import Group as RGroup
-    return Panel(RGroup(summary, trades_t),
+    return Panel(Group(summary, trades_t),
                  title="[bold]Bot Performance[/bold]", border_style="yellow", box=box.ROUNDED)
 
 
-def panel_tasks(tasks: List[Task]) -> Panel:
-    from rich.console import Group as RGroup
-
-    # ── Current bot step ──────────────────────────────────────────────────
+def panel_tasks(tasks: List[Task], scheduler: "Scheduler") -> Panel:
     state = _read_bot_state()
     step  = state.get("step", "idle")
     phase = state.get("phase", "—")
     ts    = state.get("ts",   "—")
 
-    # When Claude is active, dig into logs for the fine-grained phase
     if step == "claude_active":
-        claude_step = _get_claude_step()
-        phase = f"Claude → {claude_step}"
+        phase = f"Claude → {_get_claude_step()}"
 
     STEP_ICONS = {
-        "idle":         ("○", "dim"),
-        "scanning":     ("◐", "cyan bold"),
-        "no_signals":   ("○", "dim green"),
-        "claude_active":("●", "bold yellow"),
-        "error":        ("✗", "bold red"),
+        "idle":          ("○", "dim"),
+        "scanning":      ("◐", "cyan bold"),
+        "no_signals":    ("○", "dim green"),
+        "claude_active": ("●", "bold yellow"),
+        "error":         ("✗", "bold red"),
     }
     icon, color = STEP_ICONS.get(step, ("○", "dim"))
-    step_label  = step.upper().replace("_", " ")
 
     step_grid = Table.grid(padding=(0, 2))
     step_grid.add_column(style="dim", width=10)
     step_grid.add_column()
     step_grid.add_row(
         "Bot step",
-        f"[{color}]{icon} {step_label}[/{color}]  [dim]{phase}[/dim]  [dim white]{ts}[/dim white]",
+        f"[{color}]{icon} {step.upper().replace('_', ' ')}[/{color}]  "
+        f"[dim]{phase}[/dim]  [dim white]{ts}[/dim white]",
     )
 
-    # ── Scheduled tasks ───────────────────────────────────────────────────
     t = Table.grid(padding=(0, 2))
     t.add_column(style="dim", width=10)
-    t.add_column(width=12)
+    t.add_column(width=14)
     t.add_column(width=14)
     t.add_column()
 
     for task in tasks:
+        lf = scheduler.last_fired(task)
+
         if task.is_running:
             status = "[bold yellow]● Running[/bold yellow]"
         else:
-            secs = task.seconds_until_next()
-            status = "[green]● Idle[/green]" if secs and secs > 60 else "[cyan]● Due soon[/cyan]"
+            secs   = task.seconds_until_next(lf)
+            status = ("[cyan]● Due soon[/cyan]" if secs is not None and secs <= 60
+                      else "[green]● Idle[/green]")
 
-        last = (datetime.fromtimestamp(task.last_run).strftime("%H:%M:%S")
-                if task.last_run > 0 else "—")
-        nxt    = task.next_run_label()
+        last   = datetime.fromtimestamp(lf).strftime("%H:%M:%S") if lf > 0 else "—"
+        nxt    = task.next_run_label(lf)
         result = task.last_result[:45]
-        fast_tag = " [bold yellow](fast)[/bold yellow]" if (
-            task.fast_interval_sec and _positions_open and task.interval_sec
-        ) else ""
+        fast_tag = (" [bold yellow](fast)[/bold yellow]"
+                    if task.fast_interval_sec and _positions_open else "")
         t.add_row(task.label, status, f"next {nxt}{fast_tag}", f"[dim]{last}  {result}[/dim]")
 
     return Panel(
-        RGroup(step_grid, Text(""), t),
+        Group(step_grid, Text(""), t),
         title="[bold]Schedule[/bold]", border_style="green", box=box.ROUNDED,
     )
 
 
 def panel_positions(wallet, positions, pending: List[dict] = None) -> Optional[Panel]:
-    # Spot coin holdings (non-USDT coins with positive balance)
     spot_rows = []
     if wallet:
         for c in wallet.get("coin", []):
@@ -516,12 +569,10 @@ def panel_positions(wallet, positions, pending: List[dict] = None) -> Optional[P
             usd = float(c.get("usdValue", 0))
             if qty < 1e-8 or usd < 0.01:
                 continue
-            price = usd / qty if qty > 0 else 0
-            spot_rows.append((c["coin"], qty, usd, price))
+            spot_rows.append((c["coin"], qty, usd, usd / qty if qty > 0 else 0))
 
     if pending is None:
         pending = []
-
     if not positions and not spot_rows and not pending:
         return None
 
@@ -543,68 +594,44 @@ def panel_positions(wallet, positions, pending: List[dict] = None) -> Optional[P
         except (ValueError, TypeError):
             return "[dim]—[/dim]"
 
-    # ── Perp futures ─────────────────────────────────────────────────────
     for p in positions:
         pnl      = float(p.get("unrealisedPnl", 0))
         entry    = float(p.get("avgPrice", 0))
         mark     = float(p.get("markPrice", 0))
         size     = float(p.get("size", 0))
-        notional = mark * size   # live market value of position
+        notional = mark * size
         roi_pct  = (pnl / (entry * size) * 100) if entry * size > 0 else 0
-
         pnl_col  = "green" if pnl >= 0 else "red"
         sign     = "+" if pnl >= 0 else "-"
-        pnl_s    = f"[{pnl_col}]{sign}${abs(pnl):.2f} ({roi_pct:+.2f}%)[/{pnl_col}]"
-
-        side  = p.get("side", "")
-        lev   = p.get("leverage", "?")
-        dir_s = "[green]Long[/green]" if side == "Buy" else "[red]Short[/red]"
-
+        side     = p.get("side", "")
         t.add_row(
-            f"[cyan]Fut {lev}x[/cyan]",
+            f"[cyan]Fut {p.get('leverage', '?')}x[/cyan]",
             p["symbol"],
-            dir_s,
-            f"${entry:,.2f}",
-            f"${mark:,.2f}",
-            f"[dim]${notional:,.2f}[/dim]",
+            "[green]Long[/green]" if side == "Buy" else "[red]Short[/red]",
+            f"${entry:,.2f}", f"${mark:,.2f}", f"[dim]${notional:,.2f}[/dim]",
             fmt_price(p.get("stopLoss",   "")),
             fmt_price(p.get("takeProfit", "")),
-            pnl_s,
+            f"[{pnl_col}]{sign}${abs(pnl):.2f} ({roi_pct:+.2f}%)[/{pnl_col}]",
         )
 
-    # ── Spot holdings ─────────────────────────────────────────────────────
     for coin, qty, usd, price in spot_rows:
-        t.add_row(
-            "[yellow]Spot[/yellow]",
-            f"{coin}USDT",
-            "[green]Long[/green]",
-            "[dim]—[/dim]",
-            f"${price:,.2f}",
-            f"[dim]${usd:,.2f}[/dim]",
-            "[dim]—[/dim]",
-            "[dim]—[/dim]",
-            "[dim]—[/dim]",
-        )
+        t.add_row("[yellow]Spot[/yellow]", f"{coin}USDT", "[green]Long[/green]",
+                  "[dim]—[/dim]", f"${price:,.2f}", f"[dim]${usd:,.2f}[/dim]",
+                  "[dim]—[/dim]", "[dim]—[/dim]", "[dim]—[/dim]")
 
-    # ── Pending limit orders ───────────────────────────────────────────────
     for o in pending:
-        side      = o.get("side", "")
-        dir_s     = "[green]Long[/green]"  if side == "Buy"  else "[red]Short[/red]"
-        lev       = o.get("leverage", "?")
-        sl        = fmt_price(o.get("stopLoss",   ""))
-        tp        = fmt_price(o.get("takeProfit", ""))
-        limit_px  = float(o.get("price", 0))
-        qty_str   = o.get("qty", "")
-        notional  = limit_px * float(qty_str) if qty_str else 0
+        side     = o.get("side", "")
+        lev      = o.get("leverage", "?")
+        limit_px = float(o.get("price", 0))
+        qty_str  = o.get("qty", "")
+        notional = limit_px * float(qty_str) if qty_str else 0
         t.add_row(
-            f"[dim]Pend {lev}x[/dim]",
-            o.get("symbol", ""),
-            dir_s,
-            f"[dim]${limit_px:,.2f}[/dim]",
-            "[dim]awaiting fill[/dim]",
+            f"[dim]Pend {lev}x[/dim]", o.get("symbol", ""),
+            "[green]Long[/green]" if side == "Buy" else "[red]Short[/red]",
+            f"[dim]${limit_px:,.2f}[/dim]", "[dim]awaiting fill[/dim]",
             f"[dim]${notional:,.2f}[/dim]",
-            sl,
-            tp,
+            fmt_price(o.get("stopLoss",   "")),
+            fmt_price(o.get("takeProfit", "")),
             "[dim yellow]● pending[/dim yellow]",
         )
 
@@ -617,60 +644,62 @@ def panel_log() -> Panel:
 
     if not entries:
         return Panel(
-            "[dim]No log data yet — waiting for first scan...[/dim]",
+            "[dim]No log data yet — first scan fires shortly...[/dim]",
             title="[bold]Claude + Task Log[/bold]", border_style="blue", box=box.ROUNDED,
         )
 
-    text = Text()
-    prev_ts = 0.0
+    text     = Text()
+    prev_ts  = 0.0
     for source, line, level, ts in entries:
-        # Print a faint time separator when the timestamp jumps > 5 minutes
         if ts - prev_ts > 300 and prev_ts > 0:
             gap_str = datetime.fromtimestamp(ts).strftime("%H:%M")
             text.append(f"{'─'*12} {gap_str} {'─'*12}\n", style="dim")
         prev_ts = ts
-
         ts_str  = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
-        s_style = SOURCE_STYLES.get(source, "dim")
-        l_style = LEVEL_STYLES.get(level, "white")
         text.append(f"{ts_str} ", style="dim")
-        text.append(f"[{source:>7}] ", style=s_style)
-        text.append(line + "\n", style=l_style)
+        text.append(f"[{SOURCE_STYLES.get(source, 'dim'):>7}] ", style=SOURCE_STYLES.get(source, "dim"))
+        text.append(line + "\n", style=LEVEL_STYLES.get(level, "white"))
 
     return Panel(text, title="[bold]Claude + Task Log[/bold]", border_style="blue", box=box.ROUNDED)
 
 
-def build_screen(wallet, positions, pending, tasks, tick):
-    now   = datetime.now().strftime("%Y-%m-%d  %H:%M:%S")
-    mode  = "DEMO" if os.getenv("BYBIT_DEMO", "true").lower() == "true" else "LIVE"
-    mc    = "yellow" if mode == "DEMO" else "bold red"
+def build_screen(wallet, positions, pending, tasks, scheduler, tick):
+    now    = datetime.now().strftime("%Y-%m-%d  %H:%M:%S")
+    mode   = "DEMO" if os.getenv("BYBIT_DEMO", "true").lower() == "true" else "LIVE"
+    mc     = "yellow" if mode == "DEMO" else "bold red"
     trades = count_todays_trades()
 
     header = Panel(
         f"[bold white]Bybit Trading Bot[/bold white]  ·  [{mc}]{mode}[/]  ·  "
-        f"[dim]{now}[/dim]  ·  "
-        f"[dim]trades today: {trades}/6[/dim]",
+        f"[dim]{now}[/dim]  ·  [dim]trades today: {trades}/6[/dim]",
         box=box.HORIZONTALS, border_style="dim",
     )
 
     from rich.columns import Columns
-    top = Columns([panel_portfolio(wallet, positions), panel_tasks(tasks)], equal=True)
+    top  = Columns([panel_portfolio(wallet, positions), panel_tasks(tasks, scheduler)], equal=True)
     pos  = panel_positions(wallet, positions, pending)
-    perf = build_screen._perf  # refreshed in main loop
-    log_p = panel_log()
+    perf = build_screen._perf
 
     parts = [header, top, panel_performance(perf)]
     if pos:
         parts.append(pos)
-    parts.append(log_p)
+    parts.append(panel_log())
     return Group(*parts)
 
 
 # ── Entry point ────────────────────────────────────────────────────────────
 def main():
     console = Console()
+    console.print("[dim]Starting trading bot monitor + scheduler...[/dim]")
+    console.print("[dim]Ctrl+C to stop.[/dim]\n")
 
-    console.print("[dim]Starting trading bot monitor (display only — launchd runs tasks)...[/dim]")
+    # Create log dir so scripts can write immediately
+    (PROJECT_DIR / "logs").mkdir(exist_ok=True)
+    (PROJECT_DIR / "logs" / "trades").mkdir(exist_ok=True)
+
+    scheduler = Scheduler(TASKS)
+    scheduler.start()
+
     wallet, positions, pending = get_portfolio()
     build_screen._perf = get_performance()
 
@@ -679,16 +708,17 @@ def main():
         with Live(console=console, refresh_per_second=2, screen=True) as live:
             while True:
                 tick += 1
-                # Portfolio: every 5 s when positions open (live PnL), 30 s when flat
                 if _positions_open or tick % 6 == 1:
                     wallet, positions, pending = get_portfolio()
-                if tick % 12 == 1:                       # every 60 s — performance
+                if tick % 12 == 1:
                     build_screen._perf = get_performance()
-                live.update(build_screen(wallet, positions, pending, TASKS, tick))
+                live.update(build_screen(wallet, positions, pending, TASKS, scheduler, tick))
                 time.sleep(5)
 
     except KeyboardInterrupt:
-        console.print("\n[dim]Monitor closed. launchd tasks continue running in background.[/dim]")
+        console.print("\n[dim]Stopping scheduler and running tasks...[/dim]")
+        scheduler.stop()
+        console.print("[dim]Monitor stopped.[/dim]")
 
 
 if __name__ == "__main__":

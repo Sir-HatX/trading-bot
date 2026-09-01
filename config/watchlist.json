@@ -9,20 +9,36 @@
     "ETHUSDT",
     "SOLUSDT",
     "XRPUSDT",
-    "BNBUSDT"
+    "BNBUSDT",
+    "LINKUSDT",
+    "ADAUSDT",
+    "DOGEUSDT",
+    "AVAXUSDT",
+    "TRXUSDT",
+    "LTCUSDT",
+    "DOTUSDT",
+    "ATOMUSDT"
   ],
   "max_allocation_pct": {
     "BTCUSDT": 0.05,
     "ETHUSDT": 0.05,
     "SOLUSDT": 0.03,
     "XRPUSDT": 0.03,
-    "BNBUSDT": 0.03
+    "BNBUSDT": 0.03,
+    "LINKUSDT": 0.03,
+    "ADAUSDT": 0.03,
+    "DOGEUSDT": 0.03,
+    "AVAXUSDT": 0.03,
+    "TRXUSDT": 0.03,
+    "LTCUSDT": 0.03,
+    "DOTUSDT": 0.03,
+    "ATOMUSDT": 0.03
   },
-  "usdt_reserve_pct": 0.20,
+  "usdt_reserve_pct": 0.10,
   "max_perp_exposure_pct": 0.30,
   "_notes": {
     "perp": "BTC removed — min notional ~$64 is unreachable at Phase 1 account size. Re-add when equity > $100.",
     "spot": "Spot usable from Phase 2 ($50+) due to 5% position limit floor vs exchange minimums.",
-    "phase1": "Phase 1 (<$50): ETH/SOL/XRP/BNB perps only, 1 position at a time, $5-$10 margin at 2x."
+    "phase1": "Phase 1 (<$50): 1 perp position at a time with small margin; expanded watchlist increases setup frequency without lowering signal quality."
   }
 }

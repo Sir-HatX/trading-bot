@@ -12,6 +12,8 @@ import os
 import subprocess
 import threading
 import time
+import warnings
+warnings.filterwarnings("ignore", module=r"urllib3")
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -59,31 +61,28 @@ LEVEL_STYLES = {
     "error":     "bold red",
 }
 SOURCE_STYLES = {
-    "Scan":    "cyan",
-    "News":    "yellow",
-    "Journal": "magenta",
+    "Scan":   "cyan",
+    "Trader": "bold green",
     "Monitor": "dim",
-    "Step":    "bold green",
 }
 
 
 def classify_line(line: str) -> str:
     low = line.lower()
-    if line.startswith("[STEP]"):
-        return "alert"
+    # Suppress harmless macOS urllib3/LibreSSL noise
+    if "notopenssl" in low or "libressl" in low or "warnings.warn(" in low:
+        return "dim"
     if any(k in low for k in ("error", "failed", "exception", "traceback")):
         return "error"
-    if any(k in low for k in ("invoking claude", "signals found", "scan complete")):
-        return "alert"
-    if line.startswith("[DONE]") or any(k in line for k in ("COMPLETE", "placed", "Order")):
+    if any(k in low for k in ("order placed", "✓ order", "✓ closed", "✓ updated",
+                               "trade placed", "scan complete", "done [")):
         return "success"
-    if line.startswith(("[READ]", "[RUN]", "[WRITE]", "[EDIT]", "[TOOL]")):
-        return "dim"
-    if any(k in low for k in ("decision:", "evaluating", "skipped:", "signal:", "positions:", "news ")):
+    if any(k in low for k in ("[pass]", "[fail]", "halt", "emergency")):
+        return "highlight" if "[pass]" in low else "error"
+    if any(k in low for k in ("evaluating", "skipped:", "signal:", "strong [",
+                               "valid [", "← signal", "oversold", "overbought")):
         return "highlight"
-    if any(k in low for k in ("← signal", "← ma cross", "oversold", "overbought")):
-        return "highlight"
-    if "===" in line or "───" in line:
+    if "===" in line or "───" in line or "═══" in line:
         return "dim"
     return "normal"
 
@@ -102,9 +101,8 @@ def _refresh_file_logs():
 
     log_dir = PROJECT_DIR / "logs"
     buckets = [
-        ("run_scan_*.log",    "Scan",    2, 120),
-        ("run_news_*.log",    "News",    1, 20),
-        ("run_journal_*.log", "Journal", 1, 30),
+        ("run_scan_*.log",    "Scan",   2, 80),
+        ("auto_trader_*.log", "Trader", 2, 60),
     ]
     entries: List[tuple] = []
     for pattern, source, n_files, n_lines in buckets:
@@ -130,14 +128,6 @@ def _read_bot_state() -> dict:
         return json.loads((PROJECT_DIR / "logs" / "bot_state.json").read_text())
     except Exception:
         return {"step": "idle", "phase": "Waiting for first scan", "ts": "—", "epoch": 0}
-
-
-def _get_claude_step() -> str:
-    _refresh_file_logs()
-    for _src, line, _lv, _ts in reversed(_file_cache):
-        if line.startswith("[STEP]"):
-            return line[6:].strip()
-    return "Initializing..."
 
 
 # ── Task definition ────────────────────────────────────────────────────────
@@ -222,20 +212,6 @@ TASKS = [
         interval_sec=1800,
         fast_interval_sec=300,
     ),
-    Task(
-        name="news_update",
-        label="News",
-        script="run_news_update.sh",
-        log_pattern="run_news_*.log",
-        interval_sec=7200,
-    ),
-    Task(
-        name="journal",
-        label="Journal",
-        script="run_journal.sh",
-        log_pattern="run_journal_*.log",
-        daily_time="02:00",
-    ),
 ]
 
 
@@ -286,9 +262,9 @@ class Scheduler:
             interval  = (task.fast_interval_sec
                          if task.fast_interval_sec and _positions_open
                          else task.interval_sec)
-            # Use whichever is more recent: our own fire record or the log file
-            reference = max(last_fired, task.last_run)
-            return (now - reference) >= interval
+            # Only use this process's own fire record — ignore log file mtime
+            # so restarting monitor always triggers a fresh scan immediately
+            return (now - last_fired) >= interval
 
         if task.daily_time is not None:
             h, m = map(int, task.daily_time.split(":"))
@@ -366,23 +342,74 @@ def count_todays_trades() -> int:
         return count
 
 
-def _bot_entry_prices() -> List[tuple]:
+def _bot_entries() -> List[tuple]:
+    """
+    Return list of (symbol, entry_price) for auto_trader entries only.
+    Auto_trader entries: have 'Order ID:' AND no 'Portfolio at time:'.
+    """
     import re
-    entries = []
-    pattern = re.compile(
-        r"— (?:SHORT|LONG|BUY|SELL) (\w+)\n- Qty:[^|]+\| Entry: \$([0-9,.]+)",
-        re.IGNORECASE,
-    )
-    for f in (PROJECT_DIR / "logs" / "trades").glob("*.md"):
+    results = []
+    header_re = re.compile(r"## [^\n]+— (?:SHORT|LONG) (\w+)", re.IGNORECASE)
+    entry_re  = re.compile(r"Entry: \$([0-9,.]+)")
+    oid_re    = re.compile(r"Order ID:", re.IGNORECASE)
+    for f in sorted((PROJECT_DIR / "logs" / "trades").glob("perp_*.md")):
         try:
-            for m in pattern.finditer(f.read_text()):
-                entries.append((m.group(1), float(m.group(2).replace(",", ""))))
+            content = f.read_text()
+            blocks  = re.split(r"\n(?=## )", content)
+            for block in blocks:
+                if "Portfolio at time:" in block:
+                    continue   # Claude-era with explicit marker
+                if not oid_re.search(block):
+                    continue   # No Order ID = old Claude entry without marker
+                hm = header_re.search(block)
+                em = entry_re.search(block)
+                if hm and em:
+                    sym   = hm.group(1)
+                    price = float(em.group(1).replace(",", ""))
+                    results.append((sym, price))
         except Exception:
             pass
-    return entries
+    return results
+
+
+def _sim_perf_from_file():
+    """Read simulated trade history from logs/sim_trades.json."""
+    sim_file = PROJECT_DIR / "logs" / "sim_trades.json"
+    try:
+        trades = json.loads(sim_file.read_text()) if sim_file.exists() else []
+    except Exception:
+        trades = []
+    if not trades:
+        return {"trades": [], "total_pnl": 0, "today_pnl": 0,
+                "wins": 0, "losses": 0, "best": 0, "worst": 0}
+    today_ms  = datetime.now().replace(
+        hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000
+    all_pnls  = [t["pnl"] for t in trades]
+    today_pnl = sum(t["pnl"] for t in trades if t.get("exit_ts", 0) >= today_ms)
+    wins      = sum(1 for p in all_pnls if p > 0)
+    rows      = [
+        {
+            "symbol":    t["symbol"],
+            "direction": "Long" if t["bias"] == "long" else "Short",
+            "entry":     t["entry"], "exit": t["exit"],
+            "pnl":       t["pnl"],   "ts":   t.get("exit_ts", 0),
+        }
+        for t in reversed(trades[-8:])
+    ]
+    return {
+        "trades":    rows,
+        "total_pnl": sum(all_pnls),
+        "today_pnl": today_pnl,
+        "wins":      wins,
+        "losses":    len(all_pnls) - wins,
+        "best":      max(all_pnls) if all_pnls else 0,
+        "worst":     min(all_pnls) if all_pnls else 0,
+    }
 
 
 def get_performance():
+    if os.getenv("BOT_SIM", "false").lower() == "true":
+        return _sim_perf_from_file()
     try:
         s          = _bybit_session()
         all_trades = s.get_closed_pnl(category="linear", limit=50)["result"]["list"]
@@ -390,16 +417,19 @@ def get_performance():
             return {"trades": [], "total_pnl": 0, "today_pnl": 0,
                     "wins": 0, "losses": 0, "best": 0, "worst": 0}
 
-        bot_entries = _bot_entry_prices()
-        def is_bot_trade(t) -> bool:
-            if not bot_entries:
-                return True
-            sym   = t.get("symbol", "")
-            entry = float(t.get("avgEntryPrice", 0))
-            tol   = 2.0 if "BTC" in sym else 0.5
-            return any(s == sym and abs(e - entry) <= tol for s, e in bot_entries)
+        bot_entries = _bot_entries()   # [(symbol, entry_price), ...]
 
-        trades    = [t for t in all_trades if is_bot_trade(t)]
+        def is_bot_trade(t) -> bool:
+            sym        = t.get("symbol", "")
+            avg_entry  = float(t.get("avgEntryPrice", 0))
+            # Match on symbol + entry price within 0.6%
+            # (wider tolerance for partial-fill averages)
+            return any(
+                s == sym and avg_entry > 0 and abs(avg_entry - p) / avg_entry <= 0.006
+                for s, p in bot_entries
+            )
+
+        trades = [t for t in all_trades if is_bot_trade(t)]
         if not trades:
             return {"trades": [], "total_pnl": 0, "today_pnl": 0,
                     "wins": 0, "losses": 0, "best": 0, "worst": 0}
@@ -463,8 +493,11 @@ def panel_portfolio(wallet, positions) -> Panel:
 
 
 def panel_performance(perf) -> Panel:
+    sim_mode = os.getenv("BOT_SIM", "false").lower() == "true"
+    title    = "[bold][cyan]Simulated[/cyan] Performance[/bold]" if sim_mode else "[bold]Performance[/bold]"
+
     if perf is None:
-        return Panel("[dim]Loading...[/dim]", title="Performance",
+        return Panel("[dim]Loading...[/dim]", title=title,
                      border_style="yellow", box=box.ROUNDED)
 
     total  = perf["wins"] + perf["losses"]
@@ -472,6 +505,15 @@ def panel_performance(perf) -> Panel:
     wr_col = "green" if wr_pct >= 50 else "red"
     tp_col = "green" if perf["total_pnl"] >= 0 else "red"
     td_col = "green" if perf["today_pnl"] >= 0 else "red"
+
+    # Show open sim positions count when in sim mode
+    sim_open = 0
+    if sim_mode:
+        try:
+            sim_pos = json.loads((PROJECT_DIR / "logs" / "sim_positions.json").read_text())
+            sim_open = len(sim_pos)
+        except Exception:
+            pass
 
     summary = Table.grid(padding=(0, 2))
     summary.add_column(style="dim"); summary.add_column()
@@ -481,6 +523,8 @@ def panel_performance(perf) -> Panel:
         f"[{wr_col} bold]{perf['wins']}W / {perf['losses']}L  ({wr_pct:.0f}%)[/]")
     summary.add_row("Best / Worst",
         f"[green]+${perf['best']:.2f}[/]  [dim]/[/]  [red]-${abs(perf['worst']):.2f}[/]")
+    if sim_mode:
+        summary.add_row("Open (sim)", f"[cyan]{sim_open} position{'s' if sim_open != 1 else ''}[/cyan]")
 
     trades_t = Table(box=box.SIMPLE, show_header=True, header_style="bold dim", padding=(0, 1))
     trades_t.add_column("Symbol",  width=9)
@@ -488,19 +532,24 @@ def panel_performance(perf) -> Panel:
     trades_t.add_column("Entry",   justify="right", width=11)
     trades_t.add_column("Exit",    justify="right", width=11)
     trades_t.add_column("PnL",     justify="right", width=10)
-    trades_t.add_column("Time",    width=12)
+    trades_t.add_column("Reason" if sim_mode else "Time", width=18)
 
     for r in perf["trades"]:
         pnl_s = (f"[green]+${r['pnl']:.2f}[/green]" if r["pnl"] >= 0
                  else f"[red]-${abs(r['pnl']):.2f}[/red]")
         dir_s = "[green]Long[/green]" if r["direction"] == "Long" else "[red]Short[/red]"
-        ts_s  = (datetime.fromtimestamp(r["ts"] / 1000).strftime("%m-%d %H:%M")
-                 if r["ts"] else "—")
+        last_col = (r.get("reason", "—") if sim_mode
+                    else (datetime.fromtimestamp(r["ts"] / 1000).strftime("%m-%d %H:%M")
+                          if r.get("ts") else "—"))
         trades_t.add_row(r["symbol"], dir_s,
-                         f"${r['entry']:,.2f}", f"${r['exit']:,.2f}", pnl_s, ts_s)
+                         f"${r['entry']:,.2f}", f"${r['exit']:,.2f}", pnl_s, last_col)
 
-    return Panel(Group(summary, trades_t),
-                 title="[bold]Bot Performance[/bold]", border_style="yellow", box=box.ROUNDED)
+    if sim_mode and not perf["trades"]:
+        from rich.text import Text as RText
+        return Panel(Group(summary, RText("\n  [dim]No simulated trades closed yet[/dim]", justify="left")),
+                     title=title, border_style="yellow", box=box.ROUNDED)
+
+    return Panel(Group(summary, trades_t), title=title, border_style="yellow", box=box.ROUNDED)
 
 
 def panel_tasks(tasks: List[Task], scheduler: "Scheduler") -> Panel:
@@ -509,15 +558,11 @@ def panel_tasks(tasks: List[Task], scheduler: "Scheduler") -> Panel:
     phase = state.get("phase", "—")
     ts    = state.get("ts",   "—")
 
-    if step == "claude_active":
-        phase = f"Claude → {_get_claude_step()}"
-
     STEP_ICONS = {
-        "idle":          ("○", "dim"),
-        "scanning":      ("◐", "cyan bold"),
-        "no_signals":    ("○", "dim green"),
-        "claude_active": ("●", "bold yellow"),
-        "error":         ("✗", "bold red"),
+        "idle":     ("○", "dim"),
+        "scanning": ("◐", "cyan bold"),
+        "trading":  ("●", "bold green"),
+        "error":    ("✗", "bold red"),
     }
     icon, color = STEP_ICONS.get(step, ("○", "dim"))
 
@@ -645,7 +690,7 @@ def panel_log() -> Panel:
     if not entries:
         return Panel(
             "[dim]No log data yet — first scan fires shortly...[/dim]",
-            title="[bold]Claude + Task Log[/bold]", border_style="blue", box=box.ROUNDED,
+            title="[bold]Bot Log[/bold]", border_style="blue", box=box.ROUNDED,
         )
 
     text     = Text()
@@ -656,22 +701,30 @@ def panel_log() -> Panel:
             text.append(f"{'─'*12} {gap_str} {'─'*12}\n", style="dim")
         prev_ts = ts
         ts_str  = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+        s_style = SOURCE_STYLES.get(source, "dim")
+        l_style = LEVEL_STYLES.get(level, "white")
         text.append(f"{ts_str} ", style="dim")
-        text.append(f"[{SOURCE_STYLES.get(source, 'dim'):>7}] ", style=SOURCE_STYLES.get(source, "dim"))
-        text.append(line + "\n", style=LEVEL_STYLES.get(level, "white"))
+        text.append(f"[{source:>7}] ", style=s_style)
+        text.append(line + "\n", style=l_style)
 
-    return Panel(text, title="[bold]Claude + Task Log[/bold]", border_style="blue", box=box.ROUNDED)
+    return Panel(text, title="[bold]Bot Log[/bold]", border_style="blue", box=box.ROUNDED)
 
 
 def build_screen(wallet, positions, pending, tasks, scheduler, tick):
     now    = datetime.now().strftime("%Y-%m-%d  %H:%M:%S")
-    mode   = "DEMO" if os.getenv("BYBIT_DEMO", "true").lower() == "true" else "LIVE"
-    mc     = "yellow" if mode == "DEMO" else "bold red"
+    demo   = os.getenv("BYBIT_DEMO", "true").lower() == "true"
+    sim    = os.getenv("BOT_SIM",    "false").lower() == "true"
+    if demo:
+        mode, mc = "DEMO",       "yellow"
+    elif sim:
+        mode, mc = "SIMULATION", "bold cyan"
+    else:
+        mode, mc = "LIVE",       "bold red"
     trades = count_todays_trades()
 
     header = Panel(
         f"[bold white]Bybit Trading Bot[/bold white]  ·  [{mc}]{mode}[/]  ·  "
-        f"[dim]{now}[/dim]  ·  [dim]trades today: {trades}/6[/dim]",
+        f"[dim]{now}[/dim]  ·  [dim]trades today: {trades}[/dim]",
         box=box.HORIZONTALS, border_style="dim",
     )
 
@@ -687,15 +740,77 @@ def build_screen(wallet, positions, pending, tasks, scheduler, tick):
     return Group(*parts)
 
 
+# ── Clean startup — kill stale processes from any previous run ─────────────
+def _kill_previous():
+    """Kill stale auto_trader / market_scan processes. Leaves telegram_bot alive."""
+    my_pid = os.getpid()
+    killed = []
+    try:
+        result = subprocess.run(
+            ["pgrep", "-f", r"scripts/(auto_trader|market_scan)\.py"],
+            capture_output=True, text=True,
+        )
+        for pid_str in result.stdout.splitlines():
+            pid = int(pid_str.strip())
+            if pid == my_pid:
+                continue
+            try:
+                os.kill(pid, 15)
+                killed.append(pid)
+            except ProcessLookupError:
+                pass
+    except Exception:
+        pass
+    return killed
+
+
+def _ensure_telegram_bot():
+    """Start telegram_bot.py as a standalone background process if not already running."""
+    try:
+        result = subprocess.run(
+            ["pgrep", "-f", "scripts/telegram_bot.py"],
+            capture_output=True, text=True,
+        )
+        if result.stdout.strip():
+            return  # already running
+        script = PROJECT_DIR / "scripts" / "telegram_bot.py"
+        log_path = PROJECT_DIR / "logs" / "telegram_bot.log"
+        with open(log_path, "a") as lf:
+            subprocess.Popen(
+                ["python3", str(script)],
+                cwd=str(PROJECT_DIR),
+                stdout=lf, stderr=lf,
+                start_new_session=True,   # detach from monitor — survives monitor exit
+            )
+    except Exception:
+        pass
+
+
 # ── Entry point ────────────────────────────────────────────────────────────
 def main():
     console = Console()
     console.print("[dim]Starting trading bot monitor + scheduler...[/dim]")
+
+    # Kill any processes left over from a previous run
+    killed = _kill_previous()
+    if killed:
+        console.print(f"[dim]Cleaned up {len(killed)} stale process(es): {killed}[/dim]")
+    time.sleep(0.5)   # brief pause to let killed processes exit
+
     console.print("[dim]Ctrl+C to stop.[/dim]\n")
 
-    # Create log dir so scripts can write immediately
+    # Create log dirs so scripts can write immediately
     (PROJECT_DIR / "logs").mkdir(exist_ok=True)
     (PROJECT_DIR / "logs" / "trades").mkdir(exist_ok=True)
+    (PROJECT_DIR / "logs" / "indicators").mkdir(exist_ok=True)
+
+    # Write PID file — lets external scripts detect a running monitor
+    pid_file = PROJECT_DIR / "logs" / "monitor.pid"
+    pid_file.write_text(str(os.getpid()))
+
+    # Start Telegram bot as a standalone process (survives monitor restarts)
+    _ensure_telegram_bot()
+    console.print("[dim]Telegram bot: running as background process.[/dim]")
 
     scheduler = Scheduler(TASKS)
     scheduler.start()
@@ -718,6 +833,10 @@ def main():
     except KeyboardInterrupt:
         console.print("\n[dim]Stopping scheduler and running tasks...[/dim]")
         scheduler.stop()
+        try:
+            pid_file.unlink()
+        except Exception:
+            pass
         console.print("[dim]Monitor stopped.[/dim]")
 
 

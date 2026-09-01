@@ -189,7 +189,6 @@ def cmd_open(args):
         orderType="Limit",
         qty=str(qty),
         price=str(args.price),
-        leverage=str(args.leverage),
         timeInForce="PostOnly",
         stopLoss=str(args.stop_loss),
         slTriggerBy="MarkPrice",
